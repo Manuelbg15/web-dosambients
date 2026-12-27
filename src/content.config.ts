@@ -6,6 +6,8 @@ const newsSchema = z.object({
   title: z.string(),
   description: z.string(),
   date: z.coerce.date(),
+  updated: z.coerce.date().nullish(),
+  author: z.string().optional(),
   // Ruta en public/images/ (p. ej. /images/actualidad/foto.webp) o URL absoluta (imágenes del CMS)
   image: z.string().optional(),
   imageAlt: z.string().optional(),
@@ -21,9 +23,14 @@ const actualitat = defineCollection({
 });
 
 // Noticias publicadas desde el CMS (cms.dragonrcnc.com), descargadas en el build.
+// La fecha puede venir vacía; nunca se sustituye por la del build.
 const cms = defineCollection({
   loader: cmsLoader(),
-  schema: newsSchema,
+  schema: newsSchema.extend({
+    date: z.coerce.date().nullable(),
+    // NewsArticle de schema.org, listo para insertar en la página
+    jsonLd: z.record(z.unknown()).optional(),
+  }),
 });
 
 export const collections = { actualitat, cms };

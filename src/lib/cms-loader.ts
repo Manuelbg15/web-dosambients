@@ -3,37 +3,32 @@
 // así la API Key nunca llega al navegador.
 //
 // Variables de entorno (en local, en el archivo .env; en GitHub, como secrets):
-//   CMS_API_KEY  → API Key del sitio en el CMS (obligatoria para cargar noticias)
-//   CMS_API_URL  → opcional, por defecto https://cms.dragonrcnc.com/api/noticias
-//   CMS_ORIGIN   → opcional, por defecto dosambients.es
+//   CMS_API_KEY  → API Key del sitio en el CMS (obligatoria)
+//   CMS_API_URL  → opcional, por defecto https://cms.dragonrcnc.com/api/v2/noticias
 //
-// Si falta la clave o el CMS no responde, el build continúa sin noticias del CMS.
+// Si falta la clave, el CMS falla o la respuesta no es válida, el build FALLA a propósito: así no se
+// despliega y sigue en línea la versión anterior. Una lista vacía con respuesta 200 sí es válida.
 import type { Loader } from 'astro/loaders';
 import { loadEnv } from 'vite';
 
-type Raw = Record<string, unknown>;
+// Noticia tal como la devuelve la API v2 del CMS
+interface CmsPost {
+  id: string | number;
+  slug: string;
+  url: string | null;
+  title: string;
+  description: string | null;
+  content: string | null;
+  image: { url: string; alt: string | null } | null;
+  publishedAt: string | null;
+  updatedAt: string | null;
+  author: string | null;
+  jsonLd: Record<string, unknown> | null;
+}
 // Tipado mínimo de process (el proyecto no incluye @types/node)
 declare const process: { env: Record<string, string | undefined>; cwd(): string };
 
 const env = { ...loadEnv(process.env.NODE_ENV ?? 'production', process.cwd(), 'CMS_'), ...process.env };
-
-// Devuelve el primer campo con valor entre varios nombres posibles (el CMS no tiene documentación pública).
-const pick = (obj: Raw, ...keys: string[]): unknown => {
-  for (const k of keys) {
-    const v = k.split('.').reduce<unknown>((o, part) => (o && typeof o === 'object' ? (o as Raw)[part] : undefined), obj);
-    if (v !== undefined && v !== null && v !== '') return v;
-  }
-  return undefined;
-};
-
-const slugify = (s: string) =>
-  s
-    .normalize('NFD')
-    .replace(/[̀-ͯ]/g, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 80);
 
 // Texto plano a partir del HTML (para el resumen): quita etiquetas y decodifica entidades como &nbsp;
 const decodeEntities = (s: string) =>
@@ -66,83 +61,52 @@ const sanitize = (html: string) =>
     .replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
     .replace(/(href|src)\s*=\s*(["'])\s*javascript:[^"']*\2/gi, '$1="#"');
 
-const absolute = (url: string, base: string) => {
-  try {
-    return new URL(url, base).href;
-  } catch {
-    return url;
-  }
-};
-
 export function cmsLoader(): Loader {
   return {
     name: 'cms-noticias',
-    load: async ({ store, logger, parseData, generateDigest }) => {
-      const apiUrl = env.CMS_API_URL || 'https://cms.dragonrcnc.com/api/noticias';
+    load: async ({ store, logger, parseData, generateDigest, config }) => {
+      const apiUrl = env.CMS_API_URL || 'https://cms.dragonrcnc.com/api/v2/noticias';
       const apiKey = env.CMS_API_KEY;
-      const origin = env.CMS_ORIGIN || 'dosambients.es';
-      // Base para convertir rutas relativas de imágenes (/uploads/…) en URLs completas del CMS
-      const assetsBase = /^https?:/.test(apiUrl) ? new URL(apiUrl).origin : 'https://cms.dragonrcnc.com';
 
-      if (!apiKey) {
-        logger.warn('CMS_API_KEY no está definida: se publica sin noticias del CMS.');
-        store.clear();
-        return;
-      }
+      if (!apiKey) throw new Error('CMS_API_KEY no está definida: no se pueden cargar las noticias del CMS.');
 
-      let items: Raw[] = [];
-      try {
-        const res = await fetch(apiUrl, {
-          headers: { 'X-API-KEY': apiKey, Origin: origin, Accept: 'application/json' },
-          signal: AbortSignal.timeout(20000),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = (await res.json()) as unknown;
-        const list = Array.isArray(json) ? json : (pick(json as Raw, 'data', 'noticias', 'items', 'results') as unknown);
-        items = Array.isArray(list) ? (list as Raw[]) : [];
-      } catch (err) {
-        // Si el CMS falla no rompemos el build: se mantienen las noticias que hubiera en caché.
-        logger.warn(`No se han podido cargar las noticias del CMS (${(err as Error).message}).`);
-        return;
-      }
+      const res = await fetch(apiUrl, {
+        headers: { 'X-API-KEY': apiKey, Accept: 'application/json' },
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!res.ok) throw new Error(`El CMS ha respondido HTTP ${res.status} al pedir las noticias.`);
+      const posts = (await res.json()) as CmsPost[];
+      if (!Array.isArray(posts)) throw new Error('El CMS no ha devuelto una lista de noticias.');
 
       store.clear();
-      const used = new Set<string>();
-      for (const item of items) {
-        const title = String(pick(item, 'titulo', 'title', 'nombre', 'name') ?? '').trim();
-        if (!title) continue;
+      for (const post of posts) {
+        const { slug, title } = post;
+        if (!slug || !title) throw new Error(`La noticia ${post.id} del CMS no tiene slug o título.`);
+        if (store.has(slug)) throw new Error(`El CMS ha devuelto dos noticias con el slug "${slug}".`);
 
-        // El CMS devuelve status: "PUBLISHED"; si viene otro estado (borrador, programada…) no se publica.
-        const published = pick(item, 'publicado', 'published', 'activo', 'active');
-        const status = String(pick(item, 'status', 'estado') ?? '').toLowerCase();
-        if (published === false || published === 0) continue;
-        if (status && !['published', 'publicado', 'publicada', 'activo', 'active'].includes(status)) continue;
+        // El sitemap del CMS usa post.url: tiene que ser exactamente la dirección real de la página.
+        const pageUrl = new URL(`/actualidad/${slug}/`, config.site).href;
+        if (post.url !== pageUrl) {
+          logger.warn(`URL incorrecta en el CMS para "${slug}": ${post.url ?? 'sin configurar'} (debe ser ${pageUrl}).`);
+        }
 
-        const content = String(pick(item, 'contenido', 'content', 'cuerpo', 'body', 'texto', 'html') ?? '');
-        const html = sanitize(toHtml(content));
-        const summary = pick(item, 'resumen', 'descripcion', 'description', 'extracto', 'excerpt', 'entradilla');
-        const description = stripHtml(String(summary ?? html)).slice(0, 220);
-        const dateRaw = pick(item, 'fecha', 'fecha_publicacion', 'date', 'published_at', 'publishedAt', 'created_at', 'createdAt');
-        const imageRaw = pick(item, 'imagen', 'imagen_url', 'image', 'image_url', 'imageUrl', 'portada', 'thumbnail', 'foto', 'imagen.url', 'image.url');
-
-        let id = slugify(String(pick(item, 'slug', 'url_amigable') ?? title)) || `noticia-${String(pick(item, 'id', '_id') ?? used.size + 1)}`;
-        while (used.has(id)) id = `${id}-${used.size}`;
-        used.add(id);
-
+        const html = sanitize(toHtml(post.content ?? ''));
         const data = await parseData({
-          id,
+          id: slug,
           data: {
             title,
-            description,
-            date: dateRaw ? new Date(String(dateRaw)) : new Date(),
-            image: typeof imageRaw === 'string' ? absolute(imageRaw, assetsBase) : undefined,
-            imageAlt: title,
-            draft: false,
+            description: post.description || stripHtml(html).slice(0, 220),
+            date: post.publishedAt,
+            updated: post.updatedAt,
+            author: post.author || undefined,
+            image: post.image?.url,
+            imageAlt: post.image?.alt || title,
+            jsonLd: post.jsonLd ?? undefined,
           },
         });
-        store.set({ id, data, rendered: { html }, digest: generateDigest(item) });
+        store.set({ id: slug, data, rendered: { html }, digest: generateDigest({ ...post }) });
       }
-      logger.info(`${used.size} noticia(s) cargada(s) del CMS.`);
+      logger.info(`${posts.length} noticia(s) cargada(s) del CMS.`);
     },
   };
 }

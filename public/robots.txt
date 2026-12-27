@@ -3,3 +3,5 @@ Allow: /
 Disallow: /gracias/
 
 Sitemap: https://www.dosambients.es/sitemap.xml
+Sitemap: https://cms.dragonrcnc.com/sitemaps/7/noticias.xml
+Sitemap: https://cms.dragonrcnc.com/sitemaps/7/google-news.xml

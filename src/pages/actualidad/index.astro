@@ -33,9 +33,11 @@ const news = await getNews();
                     <img src={n.data.image} alt={n.data.imageAlt ?? ''} loading="lazy" class="aspect-[16/10] w-full object-cover" />
                   )}
                   <div class="p-6">
-                    <time datetime={n.data.date.toISOString()} class="text-sm text-brand-500">
-                      {formatDate(n.data.date)}
-                    </time>
+                    {n.data.date && (
+                      <time datetime={n.data.date.toISOString()} class="text-sm text-brand-500">
+                        {formatDate(n.data.date)}
+                      </time>
+                    )}
                     <h2 class="mt-2 text-xl">{n.data.title}</h2>
                     <p class="mt-2 text-muted">{n.data.description}</p>
                   </div>
